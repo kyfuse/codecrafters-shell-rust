@@ -141,12 +141,111 @@ fn parse_path_env() -> Vec<PathBuf> {
 
 /// Executes the given `raw_command`. Returns the action to perform next.
 fn eval(raw_command: &str, buf_out: &mut impl Write) -> Result<Action> {
-    let args: Vec<&str> = raw_command.split_whitespace().collect();
-    let Some(&command_name) = args.get(0) else {
+    let args: Vec<String> = parse_command(raw_command)?;
+    let Some(command_name) = args.get(0) else {
         return Ok(Action::Continue);
     };
 
-    Command::from_name(command_name).execute(&args, buf_out)
+    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_ref()).collect();
+    Command::from_name(&command_name).execute(&arg_refs, buf_out)
+}
+
+#[derive(Debug)]
+enum ParseState {
+    Default,
+    InWhitespace,
+    InSingleQuotes,
+}
+
+enum ParsedChar {
+    Char(char),
+    Literal(char),
+}
+
+/// Parses the provided command into a list of arguments.
+/// 
+/// Handles single quotes and home directory expansion.
+fn parse_command(raw_command: &str) -> Result<Vec<String>> {
+    let mut state = ParseState::Default;
+    let mut parsed_args: Vec<String> = Vec::new();
+    let mut curr_arg: Vec<ParsedChar> = Vec::new();
+    for c in raw_command.trim().chars() {
+        match state {
+            ParseState::Default | ParseState::InWhitespace if c == '\'' => {
+                // Start of single quotes
+                state = ParseState::InSingleQuotes;
+            }
+            ParseState::InSingleQuotes if c == '\'' => {
+                // End of single quotes
+                state = ParseState::Default;
+            }
+
+            ParseState::Default if c.is_whitespace() => {
+                // Start of whitespace
+                state = ParseState::InWhitespace;
+                parsed_args.push(parse_arg(&curr_arg, true)?);
+                curr_arg.clear();
+            }
+            ParseState::InWhitespace if !c.is_whitespace() => {
+                // End of whitespace
+                state = ParseState::Default;
+                curr_arg.push(ParsedChar::Char(c));
+            }
+            ParseState::InWhitespace => {}
+
+            ParseState::Default => {
+                curr_arg.push(ParsedChar::Char(c));
+            }
+            ParseState::InSingleQuotes => {
+                curr_arg.push(ParsedChar::Literal(c));
+            }
+        }
+    }
+
+    // Add trailing arg
+    if !curr_arg.is_empty() {
+        parsed_args.push(parse_arg(&curr_arg, true)?);
+        curr_arg.clear();
+    }
+
+    Ok(parsed_args)
+}
+
+/// Parses a single argument.
+/// 
+/// Handles single quotes and home directory expansion.
+fn parse_arg(raw_arg: &[ParsedChar], expand_home_dir: bool) -> Result<String> {
+    // Home directory case
+    if expand_home_dir {
+        match raw_arg {
+            [ParsedChar::Char('~')] => {
+                return get_home_dir_string();
+            }
+            [ParsedChar::Char('~'), ParsedChar::Char('/'), ..] | [ParsedChar::Char('~'), ParsedChar::Literal('/'), ..] => {
+                let home_dir_str = get_home_dir_string()?;
+                let remaining_str = parse_arg(&raw_arg[1..], false)?;
+                return Ok(home_dir_str + &remaining_str);
+            },
+            _ => {}
+        };
+    }
+    Ok(raw_arg.iter().flat_map(|c| match c {
+        ParsedChar::Char(c) => vec![*c],
+        ParsedChar::Literal(c) => vec![*c],
+    }).collect())
+}
+
+/// Returns the home dir as a string, or an error for a missing home dir and/or errors.
+fn get_home_dir_string() -> Result<String> {
+    let Some(home_dir) = env::home_dir() else {
+        anyhow::bail!("no home dir found")
+    };
+    let home_dir = home_dir.canonicalize()?;
+    let home_dir_str = home_dir
+        .into_os_string()
+        .into_string()
+        .map_err(|e| anyhow::anyhow!("could not convert to string: {}", e.display()))?;
+    Ok(home_dir_str)
 }
 
 /// Echoes the given arguments to stdout.
@@ -186,20 +285,7 @@ fn execute_cd(args: &[&str], buf_out: &mut dyn Write) -> Result<Action> {
         return Ok(Action::Continue);
     };
 
-    let home_with_remaining_part = (path_str == "~").then_some("").or_else(|| path_str.strip_prefix("~/"));
-    let path = match path_str {
-        _ if let Some(remaining_part) = home_with_remaining_part => {
-            let Some(home_dir) = env::home_dir() else {
-                write_to_buffer(buf_out, format!("cd: {}: Unable to get home directory\n", path_str))?;
-                return Ok(Action::Continue);
-            };
-            match remaining_part {
-                "" => home_dir,
-                _ => home_dir.join(PathBuf::from(remaining_part))
-            }
-        }
-        _ => PathBuf::from(path_str)
-    };
+    let path = PathBuf::from(path_str);
     if !path.is_dir() {
         write_to_buffer(buf_out, format!("cd: {}: No such file or directory\n", path.display()))?;
         return Ok(Action::Continue);
@@ -519,15 +605,85 @@ mod tests {
         assert_eq!(env::current_dir()?, path_subsubdir.canonicalize()?);
 
         let path_missing = path_subdir.canonicalize()?.join("missing");
-        unsafe {
-            env::set_var("HOME", &path_missing);
-        }
-
         let mut buf_out4: Vec<u8> = Vec::new();
-        let result4 = eval("cd ~", &mut buf_out4)?;
+        let result4 = eval("cd ~/missing", &mut buf_out4)?;
         assert_eq!(str::from_utf8(&buf_out4)?, format!("cd: {}: No such file or directory\n", path_missing.display()));
         assert_eq!(result4, Action::Continue);
         assert_eq!(env::current_dir()?, path_subsubdir.canonicalize()?);
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn eval_echo_home_dir() -> Result<()> {
+        let _cleanup_env = CleanupEnv::new()?;
+        let temp = tempfile::tempdir()?;
+
+        let path_subdir = temp.path().join("sub");
+        fs::create_dir(&path_subdir)?;
+
+        unsafe {
+            env::set_var("HOME", &path_subdir);
+        }
+
+        let mut buf_out: Vec<u8> = Vec::new();
+        let result = eval("echo ~", &mut buf_out)?;
+        assert_eq!(str::from_utf8(&buf_out)?, format!("{}\n", path_subdir.canonicalize()?.display()));
+        assert_eq!(result, Action::Continue);
+        Ok(())
+    }
+
+    #[test]
+    fn eval_echo_single_quotes() -> Result<()> {
+        let mut buf_out: Vec<u8> = Vec::new();
+        let result = eval("echo 'hello    world'", &mut buf_out)?;
+        assert_eq!(str::from_utf8(&buf_out)?, "hello    world\n");
+        assert_eq!(result, Action::Continue);
+
+        let mut buf_out: Vec<u8> = Vec::new();
+        let result = eval("echo 'hello''world'", &mut buf_out)?;
+        assert_eq!(str::from_utf8(&buf_out)?, "helloworld\n");
+        assert_eq!(result, Action::Continue);
+
+        let mut buf_out: Vec<u8> = Vec::new();
+        let result = eval("echo hello''world", &mut buf_out)?;
+        assert_eq!(str::from_utf8(&buf_out)?, "helloworld\n");
+        assert_eq!(result, Action::Continue);
+
+        let mut buf_out: Vec<u8> = Vec::new();
+        let result = eval("echo '~'", &mut buf_out)?;
+        assert_eq!(str::from_utf8(&buf_out)?, "~\n");
+        assert_eq!(result, Action::Continue);
+
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn eval_type_single_quotes() -> Result<()> {
+        let _cleanup_env = CleanupEnv::new()?;
+        let temp = tempfile::tempdir()?;
+        let path_subdir = temp.path().join("a sub dir");
+        fs::create_dir(&path_subdir)?;
+
+        let filepath1 = path_subdir.join("file 1");
+        let file1 = File::create(&filepath1)?;
+        file1.set_permissions(Permissions::from_mode(0o777))?;
+        let filepath1 = filepath1.canonicalize()?;
+
+        let filepath2 = path_subdir.join("file 2");
+        let file2 = File::create(&filepath2)?;
+        file2.set_permissions(Permissions::from_mode(0o777))?;
+        let filepath2 = filepath2.canonicalize()?;
+
+        unsafe {
+            env::set_var("PATH", temp.path());
+        }
+
+        let mut buf_out: Vec<u8> = Vec::new();
+        let result = eval("type 'a sub dir/file 1' '''a sub'' dir/file ''2'", &mut buf_out)?;
+        assert_eq!(str::from_utf8(&buf_out)?, format!("a sub dir/file 1 is {}\na sub dir/file 2 is {}\n", filepath1.display(), filepath2.display()));
+        assert_eq!(result, Action::Continue);
         Ok(())
     }
 }
